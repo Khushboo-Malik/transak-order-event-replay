@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order Webhook Replay Lab (concept)</title>
+<style>
+  :root{--ink:#18212f;--mute:#677489;--line:#e3e8ef;--bg:#f6f8fb;--ok:#0f7b55;--bad:#c0362c;--warn:#a15c07;--acc:#3a56d4}
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--ink);background:var(--bg)}
+  .shell{max-width:1100px;margin:auto;padding:20px 22px 40px}
+  .tag{display:inline-block;font-size:11px;background:#eef1ff;color:var(--acc);padding:2px 8px;border-radius:99px}
+  h1{font-size:20px;margin:8px 0 4px}
+  .note{color:var(--mute);max-width:780px;margin:0 0 14px}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px}
+  button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 12px;cursor:pointer}
+  button.primary{background:var(--acc);color:#fff;border-color:var(--acc)}
+  select{font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line)}
+  .grid{display:grid;grid-template-columns:1.1fr 1fr 1fr;gap:14px;margin-top:14px}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .col{background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;min-height:200px}
+  .col h3{margin:0 0 8px;font-size:14px}
+  .ev{font:12px/1.35 ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin:6px 0;background:#fbfcfe}
+  .ev .r{float:right;font-family:system-ui;font-weight:600;font-size:11px}
+  .applied .r{color:var(--ok)} .skipped .r{color:var(--mute)} .stale .r{color:var(--warn)} .dup .r{color:var(--mute)}
+  .skipped,.dup{opacity:.6}
+  .state{font-size:18px;font-weight:700;margin:6px 0}
+  .good{color:var(--ok)} .wrong{color:var(--bad)}
+  .alert{margin-top:14px;background:#fff7e6;border:1px solid #f5d9a8;border-radius:10px;padding:10px 12px;color:#6b4300}
+  .flow{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 2px}
+  .flow span{font-size:11px;padding:3px 8px;border-radius:99px;background:#eef1f6;color:var(--mute)}
+  .flow span.on{background:#e3f4ec;color:var(--ok);font-weight:600}
+  footer{color:var(--mute);font-size:12px;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="shell">
+  <span class="tag">Unofficial concept by Khushboo Malik · simulated events, no real API calls</span>
+  <h1>Order Webhook Replay Lab</h1>
+  <p class="note">I was going through Transak's order webhooks docs while thinking about partner integrations. Webhooks can arrive late, twice, or out of order, and a partner backend that just stores "the latest event" can show a completed order as processing. So I tried a small lab: pick a scenario, replay the events in a messy order, and compare a naive handler with an idempotent, status-ranked one. It also flags orders that go quiet in a status that has no webhook.</p>
+
+  <div class="bar">
+    <label>Scenario
+      <select id="scn">
+        <option value="happy">Successful buy (card)</option>
+        <option value="fail">Payment failed after processing</option>
+        <option value="hold">Stuck: on hold pending delivery</option>
+      </select></label>
+    <label>Delivery
+      <select id="mode">
+        <option value="shuffle">Out of order + duplicates</option>
+        <option value="clean">In order</option>
+      </select></label>
+    <button class="primary" id="go">Replay events</button>
+    <button id="again">Shuffle again</button>
+  </div>
+
+  <div class="grid">
+    <div class="col"><h3>Events as delivered</h3><div id="feed"></div></div>
+    <div class="col"><h3>Naive handler <small style="color:var(--mute)">(last event wins)</small></h3><div id="naive"></div></div>
+    <div class="col"><h3>Idempotent handler <small style="color:var(--mute)">(dedupe + status rank)</small></h3><div id="safe"></div></div>
+  </div>
+  <div id="alert"></div>
+  <footer>Safe handler rules: 1) store each (orderId, eventId, status) once, so a retried delivery is a no-op; 2) every status has a rank in the lifecycle and a lower-ranked event never overwrites a higher one; 3) terminal states (COMPLETED, FAILED, EXPIRED, CANCELLED) are final; 4) if an order sits in a status that doesn't trigger a webhook for longer than a threshold, schedule a Get Order By ID poll instead of waiting. Status names are taken from the public docs; payloads here are simplified and fake.</footer>
+</div>
+<script>
+const RANK = {AWAITING_PAYMENT_FROM_USER:1, PAYMENT_DONE_MARKED_BY_USER:2, PROCESSING:3, PENDING_DELIVERY_FROM_TRANSAK:4, ON_HOLD_PENDING_DELIVERY_FROM_TRANSAK:4.5, COMPLETED:5, FAILED:5, EXPIRED:5, CANCELLED:5};
+const TERMINAL = new Set(['COMPLETED','FAILED','EXPIRED','CANCELLED']);
+const NO_WEBHOOK = new Set(['ON_HOLD_PENDING_DELIVERY_FROM_TRANSAK']);
+const FLOW = ['AWAITING_PAYMENT_FROM_USER','PAYMENT_DONE_MARKED_BY_USER','PROCESSING','PENDING_DELIVERY_FROM_TRANSAK','COMPLETED'];
+
+const SCN = {
+  happy:['AWAITING_PAYMENT_FROM_USER','PAYMENT_DONE_MARKED_BY_USER','PROCESSING','PENDING_DELIVERY_FROM_TRANSAK','COMPLETED'],
+  fail:['AWAITING_PAYMENT_FROM_USER','PAYMENT_DONE_MARKED_BY_USER','PROCESSING','FAILED'],
+  hold:['AWAITING_PAYMENT_FROM_USER','PAYMENT_DONE_MARKED_BY_USER','PROCESSING','PENDING_DELIVERY_FROM_TRANSAK'],
+};
+let current=[];
+
+function build(){
+  const s = document.getElementById('scn').value;
+  const orderId = 'ord_'+Math.random().toString(36).slice(2,8);
+  const t0 = Date.parse('2026-11-26T10:00:00Z');
+  let evs = SCN[s].map((st,i)=>({orderId, eventId:'evt_'+(i+1), status:st, sentAt:t0+i*45000}));
+  if (document.getElementById('mode').value==='shuffle'){
+    const dups = [evs[1], evs[evs.length-1]].map(e=>({...e, retry:true}));
+    evs = evs.concat(dups);
+    for (let i=evs.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1)); [evs[i],evs[j]]=[evs[j],evs[i]];}
+    // make sure the final status is not delivered last, to show the bug
+    const lastIdx = evs.length-1;
+    if (TERMINAL.has(evs[lastIdx].status) || evs[lastIdx].status===SCN[s].at(-1)){
+      const k = evs.findIndex(e=>RANK[e.status] < RANK[SCN[s].at(-1)]);
+      if (k>=0) [evs[k],evs[lastIdx]]=[evs[lastIdx],evs[k]];
+    }
+  }
+  current = {scn:s, evs};
+}
+const tm = ms => new Date(ms).toISOString().slice(11,19);
+
+function render(){
+  const {scn, evs} = current;
+  const feed = document.getElementById('feed'), naive = document.getElementById('naive'), safe = document.getElementById('safe');
+  // naive
+  let nState=null; const nLog=[];
+  evs.forEach(e=>{ nState=e.status; nLog.push(`<div class="ev applied">${e.eventId} → ${e.status}<span class="r">written</span></div>`); });
+  // safe
+  let sState=null; const seen=new Set(); const sLog=[];
+  evs.forEach(e=>{
+    const key=e.orderId+'|'+e.eventId+'|'+e.status;
+    if (seen.has(key)){ sLog.push(`<div class="ev dup">${e.eventId} → ${e.status}<span class="r">duplicate, ignored</span></div>`); return; }
+    seen.add(key);
+    if (sState && TERMINAL.has(sState)){ sLog.push(`<div class="ev skipped">${e.eventId} → ${e.status}<span class="r">order already final</span></div>`); return; }
+    if (sState && RANK[e.status] < RANK[sState]){ sLog.push(`<div class="ev stale">${e.eventId} → ${e.status}<span class="r">older than ${sState.split('_')[0]}…, skipped</span></div>`); return; }
+    sState=e.status; sLog.push(`<div class="ev applied">${e.eventId} → ${e.status}<span class="r">applied</span></div>`);
+  });
+  const truth = SCN[scn].at(-1);
+  const flow = st => `<div class="flow">${(scn==='fail'?['AWAITING_PAYMENT_FROM_USER','PAYMENT_DONE_MARKED_BY_USER','PROCESSING','FAILED']:FLOW).map(f=>`<span class="${RANK[f]<=RANK[st]&&!(scn==='fail'&&f==='COMPLETED')?'on':''}">${f.replace(/_/g,' ').toLowerCase()}</span>`).join('')}</div>`;
+  feed.innerHTML = evs.map((e,i)=>`<div class="ev">#${i+1} ${e.eventId} · ${e.status}${e.retry?' <b>(retry)</b>':''}<br><small>sent ${tm(e.sentAt)}</small></div>`).join('');
+  naive.innerHTML = `<div class="state ${nState===truth?'good':'wrong'}">${nState}</div>${nState===truth?'<div class="good">Correct this time (events happened to arrive in order).</div>':'<div class="wrong">Wrong: the order really is '+truth+', but a late event overwrote it.</div>'}${flow(nState)}${nLog.join('')}`;
+  safe.innerHTML = `<div class="state ${sState===truth?'good':'wrong'}">${sState}</div><div class="good">Matches the real order status.</div>${flow(sState)}${sLog.join('')}`;
+
+  const alert = document.getElementById('alert');
+  if (scn==='hold'){
+    alert.innerHTML = `<div class="alert"><b>Quiet order detected.</b> After PENDING_DELIVERY_FROM_TRANSAK the order moved to ON_HOLD_PENDING_DELIVERY_FROM_TRANSAK on the provider side, and that status sends no webhook. The partner dashboard would show "pending delivery" forever. Suggested action: if no event for 15 minutes in a pre-terminal status, poll Get Order By ID and surface "On hold" to the user with an expected-resolution message.</div>`;
+  } else alert.innerHTML='';
+}
+document.getElementById('go').onclick=()=>{build();render();};
+document.getElementById('again').onclick=()=>{build();render();};
+document.getElementById('scn').onchange=()=>{build();render();};
+document.getElementById('mode').onchange=()=>{build();render();};
+build();render();
+</script>
+</body>
+</html>
